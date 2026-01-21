@@ -1,0 +1,332 @@
+//+------------------------------------------------------------------+
+//| XAUUSD Inter-Day Smart EA (MT5)                                  |
+//| Structure + Liquidity + ATR + Risk Protection                    |
+//+------------------------------------------------------------------+
+#property strict
+#include <Trade/Trade.mqh>
+CTrade trade;
+
+//================ INPUTS =================//
+input double RiskPercent      = 1.0;
+input int    ATR_Period       = 14;
+input double ATR_Multiplier   = 2.0;
+input double PartialClosePct  = 0.5;
+input int    MaxTradesPerDay  = 3;
+input double MaxDailyLossUSD  = 25.0;
+input int    MaxSpreadPoints  = 300;
+
+// Sessions (Broker Time)
+input int LondonStart = 8;
+input int LondonEnd   = 17;
+input int NYStart     = 13;
+input int NYEnd       = 22;
+
+// News Filter
+input bool UseNewsBlock = true;
+input int  NewsBlockMinutesBefore = 30;
+input int  NewsBlockMinutesAfter  = 30;
+datetime   NewsTime = 0; // set manually if needed
+
+// Dashboard
+input bool ShowDashboard = true;
+
+//================ GLOBALS =================//
+datetime LastTradeDay;
+int TradesToday = 0;
+double DailyLoss = 0;
+bool PartialTaken = false;
+
+//+------------------------------------------------------------------+
+//| Expert Init                                                      |
+//+------------------------------------------------------------------+
+int OnInit()
+{
+   LastTradeDay = TimeCurrent();
+   return(INIT_SUCCEEDED);
+}
+
+//+------------------------------------------------------------------+
+//| Expert Tick                                                      |
+//+------------------------------------------------------------------+
+void OnTick()
+{
+   if(_Symbol != "XAUUSD") return;
+
+   if(IsNewDay()) ResetDailyStats();
+   DrawDashboard();
+
+   if(NewsBlocked()) return;
+   if(!IsTradingSession()) return;
+   if(TradesToday >= MaxTradesPerDay) return;
+   if(DailyLoss >= MaxDailyLossUSD) return;
+   if(SpreadTooHigh()) return;
+
+   if(PositionSelect(_Symbol))
+   {
+      ManageOpenTrade();
+      return;
+   }
+
+   CheckTradeSetup();
+}
+
+//+------------------------------------------------------------------+
+//| Trade Setup Check                                                |
+//+------------------------------------------------------------------+
+void CheckTradeSetup()
+{
+   bool buyBias  = TrendBias(true);
+   bool sellBias = TrendBias(false);
+
+   if(buyBias &&
+      LiquiditySweep(true) &&
+      BreakOfStructure(true) &&
+      EntrySignal(true))
+      OpenTrade(ORDER_TYPE_BUY);
+
+   if(sellBias &&
+      LiquiditySweep(false) &&
+      BreakOfStructure(false) &&
+      EntrySignal(false))
+      OpenTrade(ORDER_TYPE_SELL);
+}
+
+//+------------------------------------------------------------------+
+//| Trend Bias (H1 EMA)                                              |
+//+------------------------------------------------------------------+
+bool TrendBias(bool buy)
+{
+   double ema50  = iMA(_Symbol, PERIOD_H1, 50, 0, MODE_EMA, PRICE_CLOSE, 0);
+   double ema200 = iMA(_Symbol, PERIOD_H1, 200,0, MODE_EMA, PRICE_CLOSE, 0);
+
+   if(buy)  return (ema50 > ema200);
+   else     return (ema50 < ema200);
+}
+
+//+------------------------------------------------------------------+
+//| Entry Signal (M15 Candle Confirmation)                           |
+//+------------------------------------------------------------------+
+bool EntrySignal(bool buy)
+{
+   double open1  = iOpen(_Symbol, PERIOD_M15, 1);
+   double close1 = iClose(_Symbol, PERIOD_M15, 1);
+   double high1  = iHigh(_Symbol, PERIOD_M15, 1);
+   double low1   = iLow(_Symbol, PERIOD_M15, 1);
+   double high2  = iHigh(_Symbol, PERIOD_M15, 2);
+   double low2   = iLow(_Symbol, PERIOD_M15, 2);
+
+   if(buy && close1 > open1 && low1 < low2)
+      return true;
+
+   if(!buy && close1 < open1 && high1 > high2)
+      return true;
+
+   return false;
+}
+
+//+------------------------------------------------------------------+
+//| Liquidity Sweep (Prev Day High/Low)                              |
+//+------------------------------------------------------------------+
+bool LiquiditySweep(bool buy)
+{
+   double prevHigh = iHigh(_Symbol, PERIOD_D1, 1);
+   double prevLow  = iLow(_Symbol, PERIOD_D1, 1);
+   double close    = iClose(_Symbol, PERIOD_M15, 1);
+   double high     = iHigh(_Symbol, PERIOD_M15, 1);
+   double low      = iLow(_Symbol, PERIOD_M15, 1);
+
+   if(buy && low < prevLow && close > prevLow)
+      return true;
+
+   if(!buy && high > prevHigh && close < prevHigh)
+      return true;
+
+   return false;
+}
+
+//+------------------------------------------------------------------+
+//| Break of Structure (M15)                                         |
+//+------------------------------------------------------------------+
+bool BreakOfStructure(bool buy)
+{
+   double high1 = iHigh(_Symbol, PERIOD_M15, 1);
+   double high2 = iHigh(_Symbol, PERIOD_M15, 2);
+   double low1  = iLow(_Symbol, PERIOD_M15, 1);
+   double low2  = iLow(_Symbol, PERIOD_M15, 2);
+
+   if(buy && high1 > high2)
+      return true;
+
+   if(!buy && low1 < low2)
+      return true;
+
+   return false;
+}
+
+//+------------------------------------------------------------------+
+//| Open Trade                                                       |
+//+------------------------------------------------------------------+
+void OpenTrade(ENUM_ORDER_TYPE type)
+{
+   double atr = iATR(_Symbol, PERIOD_M15, ATR_Period, 0);
+   double price, sl, tp;
+
+   PartialTaken = false;
+
+   if(type == ORDER_TYPE_BUY)
+   {
+      price = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+      sl = price - atr * ATR_Multiplier;
+      tp = price + atr * ATR_Multiplier;
+      trade.Buy(LotSize(sl), _Symbol, price, sl, tp);
+   }
+   else
+   {
+      price = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+      sl = price + atr * ATR_Multiplier;
+      tp = price - atr * ATR_Multiplier;
+      trade.Sell(LotSize(sl), _Symbol, price, sl, tp);
+   }
+
+   TradesToday++;
+}
+
+//+------------------------------------------------------------------+
+//| Manage Trade (Partial TP + ATR Runner)                           |
+//+------------------------------------------------------------------+
+void ManageOpenTrade()
+{
+   if(!PositionSelect(_Symbol)) return;
+
+   double atr = iATR(_Symbol, PERIOD_M15, ATR_Period, 0);
+   ulong ticket = PositionGetInteger(POSITION_TICKET);
+   double volume = PositionGetDouble(POSITION_VOLUME);
+   double openPrice = PositionGetDouble(POSITION_PRICE_OPEN);
+   double sl = PositionGetDouble(POSITION_SL);
+   int type = PositionGetInteger(POSITION_TYPE);
+
+   double price = (type == POSITION_TYPE_BUY) ?
+                  SymbolInfoDouble(_Symbol, SYMBOL_BID) :
+                  SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+
+   double tp1 = atr * ATR_Multiplier;
+
+   // Partial TP
+   if(!PartialTaken)
+   {
+      if(type == POSITION_TYPE_BUY && price >= openPrice + tp1)
+      {
+         trade.PositionClosePartial(ticket, volume * PartialClosePct);
+         PartialTaken = true;
+      }
+
+      if(type == POSITION_TYPE_SELL && price <= openPrice - tp1)
+      {
+         trade.PositionClosePartial(ticket, volume * PartialClosePct);
+         PartialTaken = true;
+      }
+   }
+
+   // ATR Trailing Runner
+   if(PartialTaken)
+   {
+      double newSL;
+      if(type == POSITION_TYPE_BUY)
+      {
+         newSL = price - atr * 1.2;
+         if(newSL > sl)
+            trade.PositionModify(ticket, newSL, 0);
+      }
+      else
+      {
+         newSL = price + atr * 1.2;
+         if(newSL < sl)
+            trade.PositionModify(ticket, newSL, 0);
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Lot Size Calculation                                            |
+//+------------------------------------------------------------------+
+double LotSize(double slPrice)
+{
+   double balance = AccountInfoDouble(ACCOUNT_BALANCE);
+   double riskAmt = balance * RiskPercent / 100.0;
+   double tickVal = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+   double tickSz  = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+
+   double price = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double slDist = MathAbs(price - slPrice);
+
+   double lots = riskAmt / ((slDist / tickSz) * tickVal);
+   return NormalizeDouble(lots, 2);
+}
+
+//+------------------------------------------------------------------+
+//| Session Filter                                                   |
+//+------------------------------------------------------------------+
+bool IsTradingSession()
+{
+   int hour = TimeHour(TimeCurrent());
+   if((hour >= LondonStart && hour <= LondonEnd) ||
+      (hour >= NYStart && hour <= NYEnd))
+      return true;
+   return false;
+}
+
+//+------------------------------------------------------------------+
+//| Spread Filter                                                    |
+//+------------------------------------------------------------------+
+bool SpreadTooHigh()
+{
+   double spread = (SymbolInfoDouble(_Symbol, SYMBOL_ASK) -
+                    SymbolInfoDouble(_Symbol, SYMBOL_BID)) / _Point;
+   return (spread > MaxSpreadPoints);
+}
+
+//+------------------------------------------------------------------+
+//| News Filter                                                      |
+//+------------------------------------------------------------------+
+bool NewsBlocked()
+{
+   if(!UseNewsBlock || NewsTime == 0) return false;
+
+   datetime now = TimeCurrent();
+   if(now >= NewsTime - NewsBlockMinutesBefore * 60 &&
+      now <= NewsTime + NewsBlockMinutesAfter * 60)
+      return true;
+
+   return false;
+}
+
+//+------------------------------------------------------------------+
+//| Daily Reset                                                      |
+//+------------------------------------------------------------------+
+bool IsNewDay()
+{
+   return(TimeDay(TimeCurrent()) != TimeDay(LastTradeDay));
+}
+
+void ResetDailyStats()
+{
+   TradesToday = 0;
+   DailyLoss   = 0;
+   LastTradeDay = TimeCurrent();
+}
+
+//+------------------------------------------------------------------+
+//| Dashboard                                                        |
+//+------------------------------------------------------------------+
+void DrawDashboard()
+{
+   if(!ShowDashboard) return;
+
+   Comment(
+      "XAUUSD INTER-DAY EA\n"
+      "Session: ", (IsTradingSession() ? "ACTIVE" : "OFF"), "\n",
+      "Trades Today: ", TradesToday, "\n",
+      "Daily Loss: $", DoubleToString(DailyLoss,2), "\n",
+      "News Block: ", (NewsBlocked() ? "YES" : "NO")
+   );
+}
